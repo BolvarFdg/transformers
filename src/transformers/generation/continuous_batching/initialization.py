@@ -26,6 +26,7 @@ from ...modeling_flash_attention_utils import lazy_import_flash_attention
 from ...utils import is_torch_xpu_available
 from ...utils.generic import is_flash_attention_requested
 from .cache import ATTN_TYPE_TO_ALLOCATOR, group_layers_by_attn_type
+from .cache_allocators import LINEAR_ATTENTION
 from .utils import WorkloadHints, get_accelerator_graph_name, logger
 
 
@@ -38,6 +39,10 @@ FALLBACK_DEFAULTS = {
 }
 BOUNDS = {
     "page_size": (4, 2**32),
+}
+# Layer types that cannot be captured in varlen CUDA graphs, with the reason why. Decode graphs are not affected.
+_NON_GRAPHABLE_VARLEN_LAYER_TYPES = {
+    LINEAR_ATTENTION: "linear attention kernels read the sequence lengths on the host, which cannot be captured",
 }
 
 
@@ -83,6 +88,13 @@ def resolve_continuous_batching_config(
     decide_use_cuda_graphs(
         cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed, cuda_graph_requested=cuda_graph_requested
     )
+    # Some layer types cannot be captured in varlen CUDA graphs: turn those graphs off and warn the user
+    layer_types = group_layers_by_attn_type(config)
+    reasons = [reason for layer_type, reason in _NON_GRAPHABLE_VARLEN_LAYER_TYPES.items() if layer_type in layer_types]
+    use_varlen_graph, use_decode_graph = cb_config.cuda_graph_booleans
+    if reasons and use_varlen_graph:
+        logger.warning(f"Turning off varlen CUDA graphs for CB because {', '.join(reasons)}")
+        cb_config.use_cuda_graph = (False, use_decode_graph)
 
     # Decide if asynchronous batching should be used. Should happen after CUDA graphs are decided.
     decide_use_async_batching(cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed)
