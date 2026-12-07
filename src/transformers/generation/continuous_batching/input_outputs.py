@@ -558,7 +558,6 @@ class ContinuousBatchingIOs:
 
         # For the attributes that are lists of tensors, we construct list of tensor references
         for i, cache_allocator in enumerate(self.cache.cache_allocators.values()):
-
             # For linear attention layers, the max number of states is the number of sequences
             if isinstance(cache_allocator, LinearAttentionCacheAllocator):
                 read_index_size = write_index_size = num_sequences
