@@ -502,14 +502,22 @@ class PagedAttentionCache:
 
         return key_states, value_states
 
-    def get_linear_states(self, layer_idx: int, state_idx: int, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+    def get_linear_state_indices(
+        self, layer_idx: int, state_idx: int = 0, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns the read and write indices of the states of the given layer, one of each per sequence."""
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        return kwargs["read_index"][allocator.index], kwargs["write_index"][allocator.index]
+
+    def get_linear_state_history(self, layer_idx: int, state_idx: int = 0, **kwargs) -> torch.Tensor:
         """Returns the cache_indices and has_previous_state for the given layer and state index."""
         allocator = self.layer_to_allocator[layer_idx]
         if not isinstance(allocator, LinearAttentionCacheAllocator):
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
-        cache_indices = kwargs["write_index"][allocator.index]
         has_previous_state = kwargs["read_index"][allocator.index] != allocator.read_trash_index
-        return cache_indices, has_previous_state
+        return has_previous_state
 
     def get_conv_state(self, layer_idx: int, state_idx: int) -> torch.Tensor:
         """Returns the conv state for the given layer and state index."""
@@ -518,17 +526,14 @@ class PagedAttentionCache:
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
         return allocator.get_conv_state(layer_idx, state_idx).transpose(1, 2)
 
-    def get_recurrent_state(
-        self, layer_idx: int, state_idx: int, as_initial_state: bool = False, **kwargs
-    ) -> torch.Tensor:
+    def get_recurrent_state(self, layer_idx: int, state_idx: int, gathered: bool = True, **kwargs) -> torch.Tensor:
         """Returns the recurrent state for the given layer and state index."""
-        # Get the recurrent states for this layer
         allocator = self.layer_to_allocator[layer_idx]
         if not isinstance(allocator, LinearAttentionCacheAllocator):
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
         recurrent_state = allocator.get_recurrent_state(layer_idx, state_idx)
-        # If the recurrent states are asked as initial states, gather them with the read_index
-        if as_initial_state:
+        # If the states are needed as a gathered tensor rather than a view, gather them with the read_index
+        if gathered:
             recurrent_state = recurrent_state[kwargs["read_index"][allocator.index]]
         return recurrent_state
 

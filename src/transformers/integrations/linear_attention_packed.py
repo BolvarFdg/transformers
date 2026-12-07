@@ -70,7 +70,8 @@ def varlen_causal_conv1d_forward(
         has_previous_state = torch.zeros(batch_size, dtype=torch.bool, device=hidden_states.device)
     elif isinstance(cache, PagedAttentionCache):
         conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx)
-        cache_indices, has_previous_state = cache.get_linear_states(layer_idx, state_idx=state_idx, **kwargs)
+        cache_indices, _ = cache.get_linear_state_indices(layer_idx, state_idx=state_idx, **kwargs)
+        has_previous_state = cache.get_linear_state_history(layer_idx, state_idx=state_idx, **kwargs)
 
     # TODO: add a decode-specific path
     out = conv1d_and_update_varlen(
@@ -189,9 +190,13 @@ def varlen_gated_delta_rule_forward(
         )
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
+    # Decode batches have a single token per sequence: their states are updated in place, without the chunk kernel,
+    # which reads the sequence lengths on the host and thus cannot be captured in CUDA graphs
+    if isinstance(cache, PagedAttentionCache) and kwargs.get("max_length_q") == 1:
+        return paged_gated_delta_rule_decode(query, key, value, g, beta, cache, layer_idx, state_idx, **kwargs)
+
     initial_state = None
     if cache is not None:
-        kwargs["as_initial_state"] = True
         initial_state = cache.get_recurrent_state(layer_idx, state_idx=state_idx, **kwargs)
 
     core_attn_out, final_state = chunk_gated_delta_rule(
@@ -208,3 +213,50 @@ def varlen_gated_delta_rule_forward(
     if cache is not None:
         cache.update_recurrent_state(final_state, layer_idx, state_idx, **kwargs)
     return core_attn_out
+
+
+def paged_gated_delta_rule_decode(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cache: PagedAttentionCache,
+    layer_idx: int,
+    state_idx: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    """Version of `varlen_gated_delta_rule_forward` for decode batches, where each sequence has a single token. Each
+    recurrent state is read and written in place in the paged cache, by the recurrent kernel of Gated DeltaNet 2. The
+    gated delta rule is a special case of it, with the decay `g` and the gates `b` and `w` broadcast over the heads'
+    key or value dimension, and `b = w = beta`."""
+    from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
+
+    # The packed batch of one becomes a batch of single-token sequences: [num_tokens, 1, num_heads, head_dim]
+    query, key, value = (x.transpose(0, 1).contiguous() for x in (query, key, value))
+    g, beta = (x.transpose(0, 1).unsqueeze(-1) for x in (g, beta))  # [num_tokens, 1, num_v_heads, 1]
+    head_k_dim, head_v_dim = key.shape[-1], value.shape[-1]
+
+    # Sequence i reads its state at state_idx[i, num_accepted_tokens - 1] and writes it at state_idx[i, t] after its
+    # t-th token. With a single token per sequence, rows (write index, read index) and `num_accepted_tokens = 2`
+    # make each sequence read its state at state_idx[i, 1] (its read index) and write at state_idx[i, 0] (write index)
+    read_index, write_index = cache.get_linear_state_indices(layer_idx, **kwargs)
+    state_indices = torch.stack([write_index, read_index], dim=1)
+
+    kwargs["gathered"] = False  # for a paged cache, this lets the cache know to just return a view on recurrent states
+    initial_state = cache.get_recurrent_state(layer_idx, state_idx=state_idx, **kwargs)
+
+    core_attn_out, _ = fused_recurrent_gdn2_fwd(
+        q=query,
+        k=key,
+        v=value,
+        g=g.expand(-1, -1, -1, head_k_dim).contiguous(),
+        b=beta.expand(-1, -1, -1, head_k_dim).contiguous(),
+        w=beta.expand(-1, -1, -1, head_v_dim).contiguous(),
+        initial_state=initial_state,
+        inplace_final_state=True,
+        ssm_state_indices=state_indices,
+        num_accepted_tokens=torch.full_like(write_index, 2),
+        use_qk_l2norm_in_kernel=True,
+    )
+    return core_attn_out.transpose(0, 1)
