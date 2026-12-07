@@ -61,17 +61,16 @@ def varlen_causal_conv1d_forward(
     batch of one, of shape [1, conv_dim, num_tokens]. For caching, this function accepts either no cache, or a
     PagedAttentionCache with cache indices. The regular Cache is not supported because it does not plan for packed
     sequences."""
-    # No cache: create temporary states that will be discarded after the convolution
-    if cache is None:
-        batch_size = kwargs["cu_seq_lens_q"].shape[0] - 1
-        state_len = conv1d.kernel_size[0] - 1
-        conv_state = hidden_states.new_zeros(batch_size + 1, state_len, hidden_states.shape[1]).transpose(1, 2)
-        cache_indices = torch.arange(1, batch_size + 1, device=hidden_states.device)
-        has_previous_state = torch.zeros(batch_size, dtype=torch.bool, device=hidden_states.device)
-    elif isinstance(cache, PagedAttentionCache):
-        conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx)
-        _, cache_indices = cache.get_linear_state_indices(layer_idx, state_idx=state_idx, **kwargs)
-        has_previous_state = cache.get_linear_state_history(layer_idx, state_idx=state_idx, **kwargs)
+    # Without a cache, every sequence starts from a blank state and its next state is discarded
+    conv_state = read_index = write_index = None
+    if isinstance(cache, PagedAttentionCache):
+        conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx, gathered=False)
+        read_index, write_index = cache.get_linear_state_indices(layer_idx, state_idx=state_idx, **kwargs)
+    elif cache is not None:
+        raise ValueError(
+            f"Packed sequences need a `PagedAttentionCache` or no cache, got a {type(cache).__name__}, which does not "
+            "keep one state per sequence."
+        )
 
     # TODO: add a decode-specific path
     out = conv1d_and_update_varlen(
@@ -80,8 +79,8 @@ def varlen_causal_conv1d_forward(
         conv1d.bias,
         conv_state,
         kwargs["cu_seq_lens_q"],
-        cache_indices,
-        has_previous_state,
+        read_index,
+        write_index,
         activation,
     )
     return out[None]
@@ -93,10 +92,10 @@ def conv1d_and_update_varlen(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
-    conv_state: torch.Tensor,
+    conv_state: torch.Tensor | None,
     cu_seq_lens_q: torch.Tensor,
-    cache_indices: torch.Tensor,
-    has_previous_state: torch.Tensor,
+    read_index: torch.Tensor | None,
+    write_index: torch.Tensor | None,
     activation: str | None = None,
 ) -> torch.Tensor:
     """Depthwise causal conv1d over packed sequences, with per-sequence conv states that are updated in place.
@@ -107,10 +106,13 @@ def conv1d_and_update_varlen(
         bias: Optional conv bias of shape [conv_dim].
         conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
             conv_kernel_size at a time, state_len = conv_kernel_size - 1. Like vLLM, it is expected to be the transpose
-            of a [cache_size, state_len, conv_dim] tensor (channels-last), which avoids copies.
+            of a [cache_size, state_len, conv_dim] tensor (channels-last), which avoids copies. `None` for no cache:
+            every sequence starts from a blank state and its next state is discarded.
         cu_seq_lens_q: Cumulative sequence lengths, shape [batch_size + 1].
-        cache_indices: Physical index of each cached state, read then overwritten, shape [batch_size].
-        has_previous_state: Bool tensor of shape [batch_size] indicating if the state in cache is initialized.
+        read_index: Index of the cached state each sequence starts from, shape [batch_size]. A sequence with no past
+            reads a zero-filled state. Only used with a `conv_state`.
+        write_index: Index at which the next state of each sequence is written, shape [batch_size]. Only used with a
+            `conv_state`.
         activation: Name of the activation applied to the output or `None` for no activation.
 
     Returns:
@@ -122,7 +124,6 @@ def conv1d_and_update_varlen(
     batch_size = cu_seq_lens_q.shape[0] - 1
     device = hidden_states.device
     cu_seq_lens_q = cu_seq_lens_q.long()
-    cache_indices = cache_indices.long()
 
     # For each token, find its sequence index and its position in that sequence. Padding tokens are considered part of
     # the last sequence.
@@ -130,11 +131,16 @@ def conv1d_and_update_varlen(
     seq_idx = torch.searchsorted(cu_seq_lens_q[1:], token_idx, right=True).clamp_(max=batch_size - 1)
     positions = token_idx - cu_seq_lens_q[seq_idx]
 
-    # Gather old states
-    conv_state = conv_state.transpose(1, 2)  # [cache_size, state_len, conv_dim]
-    old_states = conv_state[cache_indices]  # [batch_size, state_len, conv_dim]
-    # Zero out un-initialized states
-    old_states = old_states * has_previous_state[:, None, None].to(old_states.dtype)
+    # Gather old states, or start from blank ones without a cache
+    if conv_state is None:
+        old_states = hidden_states.new_zeros(batch_size, state_len, conv_dim)
+    else:
+        if read_index is None or write_index is None:
+            raise ValueError("Reading and writing the conv states needs their `read_index` and `write_index`.")
+        read_index, write_index = read_index.long(), write_index.long()
+        conv_state = conv_state.transpose(1, 2)  # [cache_size, state_len, conv_dim]
+        old_states = conv_state[read_index]  # [batch_size, state_len, conv_dim]
+
     # Flatten the first two dims to get a token-major view
     num_state_tokens = batch_size * state_len
     old_states = old_states.reshape(num_state_tokens, conv_dim)
@@ -157,15 +163,16 @@ def conv1d_and_update_varlen(
     out = out + bias.float() if bias is not None else out
     out = ACT2FN[activation](out) if activation is not None else out
 
-    # New state = last state_len inputs of (old state ++ new tokens), gathered before writing back
+    # New state = last state_len inputs of (old state ++ new tokens), gathered before writing back (if there's a cache)
     # TODO: can this be optimized / simplified?
-    seqlens = cu_seq_lens_q[1:] - cu_seq_lens_q[:-1]  # [batch_size]
-    rel_pos = seqlens[:, None] - state_len + torch.arange(state_len, device=device)[None]  # [batch_size, state_len]
-    new_token_rows = num_state_tokens + cu_seq_lens_q[:-1, None] + rel_pos
-    old_state_rows = torch.arange(1, batch_size + 1, device=device)[:, None] * state_len + rel_pos
-    rows = torch.where(rel_pos >= 0, new_token_rows, old_state_rows)
-    new_states = all_states[rows]  # [batch_size, state_len, conv_dim]
-    conv_state.index_copy_(0, cache_indices, new_states.to(conv_state.dtype))
+    if conv_state is not None:
+        seqlens = cu_seq_lens_q[1:] - cu_seq_lens_q[:-1]  # [batch_size]
+        rel_pos = seqlens[:, None] - state_len + torch.arange(state_len, device=device)[None]  # [b_size, state_len]
+        new_token_rows = num_state_tokens + cu_seq_lens_q[:-1, None] + rel_pos
+        old_state_rows = torch.arange(1, batch_size + 1, device=device)[:, None] * state_len + rel_pos
+        rows = torch.where(rel_pos >= 0, new_token_rows, old_state_rows)
+        new_states = all_states[rows]  # [batch_size, state_len, conv_dim]
+        conv_state.index_copy_(0, write_index, new_states.to(conv_state.dtype))
 
     return out.t().to(hidden_states.dtype)
 
