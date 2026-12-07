@@ -70,7 +70,7 @@ def varlen_causal_conv1d_forward(
         has_previous_state = torch.zeros(batch_size, dtype=torch.bool, device=hidden_states.device)
     elif isinstance(cache, PagedAttentionCache):
         conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx)
-        cache_indices, _ = cache.get_linear_state_indices(layer_idx, state_idx=state_idx, **kwargs)
+        _, cache_indices = cache.get_linear_state_indices(layer_idx, state_idx=state_idx, **kwargs)
         has_previous_state = cache.get_linear_state_history(layer_idx, state_idx=state_idx, **kwargs)
 
     # TODO: add a decode-specific path
