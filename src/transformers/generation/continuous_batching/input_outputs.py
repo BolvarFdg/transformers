@@ -478,13 +478,6 @@ class ContinuousBatchingIOs:
         self.cumulative_seqlens_q[: len(cumulative_seqlens_q)] = to_tensor(cumulative_seqlens_q)
         self.logits_indices[: len(logits_indices)] = to_tensor(logits_indices)
 
-        # # Padding sequences of linear attention layers start from blank states, and write them in the trash
-        # if self.linear_attention_allocator is not None:
-        #     state_index.extend(repeat(self.linear_attention_allocator.write_trash_index, fake_sequences))
-        #     has_previous_state.extend(repeat(0, fake_sequences))
-        #     self.state_index[: len(state_index)] = to_tensor(state_index)
-        #     self.has_previous_state[: len(has_previous_state)] = to_tensor(has_previous_state)
-
         # Those kwargs are either dict of tensors or tensors, so we need to handle both cases
         for layer_type, layer_type_seqlens_k in cumulative_seqlens_k.items():
             total_seqlen_k = layer_type_seqlens_k[-1]

@@ -945,31 +945,30 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
 
         # New requests read the read trash: they have no previous state, and their initial recurrent states are zeros
         kwargs = {"read_index": [torch.full((2,), allocator.read_trash_index)], "write_index": [blocks]}
-        cache_indices, has_previous_state = cache.get_linear_states(0, 0, **kwargs)
-        self.assertEqual(cache_indices.tolist(), blocks.tolist())
-        self.assertFalse(has_previous_state.any())
-        initial_state = cache.get_recurrent_state(0, 0, as_initial_state=True, **kwargs)
+        read_index, write_index = cache.get_linear_state_indices(0, 0, **kwargs)
+        self.assertTrue((read_index == allocator.read_trash_index).all())
+        self.assertEqual(write_index.tolist(), blocks.tolist())
+        initial_state = cache.get_recurrent_state(0, 0, **kwargs)
         self.assertEqual(tuple(initial_state.shape), (2, 2, 4, 4))
         self.assertTrue((initial_state == 0).all())
+        self.assertTrue((cache.get_conv_state(0, 0, **kwargs) == 0).all())
 
         # Write the states of layer 0 to the blocks, then read them back as the next initial states
         torch.manual_seed(0)
         recurrent_states = torch.randn(2, 2, 4, 4)
         conv_states = torch.randn(2, 6, 2)  # [batch_size, conv_dim, conv_kernel_size - 1], as the conv sees them
         cache.update_recurrent_state(recurrent_states, 0, **kwargs)
-        conv_state = cache.get_conv_state(0, 0)
+        conv_state = cache.get_conv_state(0, 0, gathered=False)
         conv_state.index_copy_(0, blocks, conv_states.to(conv_state.dtype))
         kwargs["read_index"] = [blocks]
-        _, has_previous_state = cache.get_linear_states(0, 0, **kwargs)
-        self.assertTrue(has_previous_state.all())
-        torch.testing.assert_close(cache.get_recurrent_state(0, 0, as_initial_state=True, **kwargs), recurrent_states)
-        torch.testing.assert_close(cache.get_conv_state(0, 0)[blocks], conv_states.to(torch.float16))
+        torch.testing.assert_close(cache.get_recurrent_state(0, 0, **kwargs), recurrent_states)
+        torch.testing.assert_close(cache.get_conv_state(0, 0, **kwargs), conv_states.to(torch.float16))
 
         # Layer 2 uses the same blocks but other bytes, and the read trash still holds zeros
-        self.assertTrue((cache.get_recurrent_state(2, 0, as_initial_state=True, **kwargs) == 0).all())
-        self.assertTrue((cache.get_conv_state(2, 0)[blocks] == 0).all())
-        self.assertTrue((cache.get_recurrent_state(0, 0)[allocator.read_trash_index] == 0).all())
-        self.assertTrue((cache.get_conv_state(0, 0)[allocator.read_trash_index] == 0).all())
+        self.assertTrue((cache.get_recurrent_state(2, 0, **kwargs) == 0).all())
+        self.assertTrue((cache.get_conv_state(2, 0, **kwargs) == 0).all())
+        self.assertTrue((cache.get_recurrent_state(0, 0, gathered=False)[allocator.read_trash_index] == 0).all())
+        self.assertTrue((cache.get_conv_state(0, 0, gathered=False)[allocator.read_trash_index] == 0).all())
 
     def test_linear_attention_misaligned_states_raise(self) -> None:
         """Each state is viewed in its own dtype from its byte offset. A float16 conv state of 3 elements would leave
@@ -989,30 +988,32 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
     def test_conv1d_and_update_varlen(
         self, lengths: list[int], has_previous: list[bool], conv_kernel_size: int
     ) -> None:
-        """Each packed sequence is convolved after its cached state, or after zeros if it has none, as if it was
-        convolved alone. The last inputs it sees become its new cached state, and the other cached states are kept."""
+        """Each packed sequence is convolved after the state at its read index (the zero-filled read trash if it has
+        none), as if it was convolved alone. The last inputs it sees become its new cached state, at its write index,
+        and the other cached states, including the read trash, are kept."""
         torch.manual_seed(0)
         conv_dim, state_len, cache_size = 5, conv_kernel_size - 1, 6
         weight, bias = torch.randn(conv_dim, conv_kernel_size), torch.randn(conv_dim)
         # The cache is channels-last, and handed out as [cache_size, conv_dim, state_len] like the paged cache does
         conv_state = torch.randn(cache_size, state_len, conv_dim).transpose(1, 2)
+        conv_state[0] = 0  # the read trash
         old_conv_state = conv_state.clone()
-        cache_indices = torch.tensor([4, 1, 3][: len(lengths)])
+        write_index = torch.tensor([4, 1, 3][: len(lengths)])
+        read_index = torch.where(torch.tensor(has_previous), write_index, 0)
         hidden_states = torch.randn(conv_dim, sum(lengths))
         cu_seq_lens_q = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
 
         out = conv1d_and_update_varlen(
-            hidden_states, weight, bias, conv_state, cu_seq_lens_q, cache_indices, torch.tensor(has_previous), "silu"
+            hidden_states, weight, bias, conv_state, cu_seq_lens_q, read_index, write_index, "silu"
         )
 
         bounds = cu_seq_lens_q.tolist()
         for i, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
-            state = old_conv_state[cache_indices[i]] if has_previous[i] else torch.zeros(conv_dim, state_len)
-            window = torch.cat([state, hidden_states[:, start:end]], dim=-1)
+            window = torch.cat([old_conv_state[read_index[i]], hidden_states[:, start:end]], dim=-1)
             expected = torch.nn.functional.conv1d(window[None], weight[:, None], bias, groups=conv_dim)[0]
             torch.testing.assert_close(out[:, start:end], torch.nn.functional.silu(expected))
-            torch.testing.assert_close(conv_state[cache_indices[i]], window[:, -state_len:])
-        untouched = [j for j in range(cache_size) if j not in cache_indices.tolist()]
+            torch.testing.assert_close(conv_state[write_index[i]], window[:, -state_len:])
+        untouched = [j for j in range(cache_size) if j not in write_index.tolist()]
         torch.testing.assert_close(conv_state[untouched], old_conv_state[untouched])
 
     def test_generate_batch_under_inference_mode(self) -> None:
